@@ -53,6 +53,17 @@ if [ $? -ne 0 ]; then
 fi
 echo "Build successful"
 
+# Production host: the hardened unit grace-chunked-uploader.service (dedicated user, sandbox,
+# env file, memory settings) must not be replaced by the generic unit generated below.
+# Deploy there = restart it with the freshly built binary.
+if systemctl cat grace-chunked-uploader.service >/dev/null 2>&1; then
+    echo "Existing unit grace-chunked-uploader.service found - restarting it with the new binary"
+    sudo systemctl restart grace-chunked-uploader.service
+    sleep 2
+    systemctl --no-pager --lines=0 status grace-chunked-uploader.service | head -5
+    exit 0
+fi
+
 # Check if running as root
 if [[ $EUID -ne 0 ]]; then
     echo "Deploy mode requires root privileges. Please run with sudo."
