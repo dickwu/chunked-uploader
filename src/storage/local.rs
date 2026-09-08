@@ -2,11 +2,15 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWriteExt, BufReader, BufWriter};
 
 use super::StorageBackend;
 use crate::db::schema::Upload;
 use crate::error::{AppError, Result};
+
+/// Buffer size used when streaming part data to/from disk. Per-request memory stays
+/// flat (~1 MiB) regardless of CHUNK_SIZE_MB instead of holding whole parts on the heap.
+const IO_BUF_SIZE: usize = 1024 * 1024;
 
 pub struct LocalStorage {
     // Temp storage for parts (local SSD - fast I/O)
@@ -129,9 +133,20 @@ impl LocalStorage {
 #[async_trait]
 impl StorageBackend for LocalStorage {
     async fn store_part(&self, upload: &Upload, part_number: i32, data: Bytes) -> Result<String> {
+        // In-memory entry point kept for API compatibility; the streaming path does the work.
+        let mut reader: &[u8] = &data;
+        self.store_part_stream(upload, part_number, &mut reader)
+            .await
+    }
+
+    async fn store_part_stream(
+        &self,
+        upload: &Upload,
+        part_number: i32,
+        reader: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<String> {
         let upload_id = &upload.id;
         let part_path = self.get_part_path(upload_id, part_number);
-        let data_len = data.len();
 
         // Parts go to local temp storage (fast SSD) - use normal async I/O
         if let Some(parent) = part_path.parent() {
@@ -140,27 +155,56 @@ impl StorageBackend for LocalStorage {
             })?;
         }
 
-        let mut file = fs::File::create(&part_path)
+        let file = fs::File::create(&part_path)
             .await
             .map_err(|e| AppError::Storage(format!("Failed to create part file: {}", e)))?;
+        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
 
-        file.write_all(&data)
-            .await
-            .map_err(|e| AppError::Storage(format!("Failed to write part data: {}", e)))?;
+        // Stream straight from the request body to disk: ~1 MiB of buffering per request
+        // instead of a whole part (50 MB by default) on the heap.
+        let write_result = async {
+            let n = tokio::io::copy(&mut *reader, &mut writer).await?;
+            writer.flush().await?;
+            Ok::<u64, std::io::Error>(n)
+        }
+        .await;
 
-        file.flush()
-            .await
-            .map_err(|e| AppError::Storage(format!("Failed to flush part data: {}", e)))?;
+        let written = match write_result {
+            Ok(n) => n,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(&part_path).await;
+                return Err(AppError::Storage(format!(
+                    "Failed to write part data: {}",
+                    e
+                )));
+            }
+        };
 
         tracing::debug!(
             "Stored part {} for upload {} ({} bytes) at {:?}",
             part_number,
             upload_id,
-            data_len,
+            written,
             part_path
         );
 
         Ok(part_path.to_string_lossy().to_string())
+    }
+
+    async fn discard_part(&self, upload_id: &str, part_number: i32) -> Result<()> {
+        let part_path = self.get_part_path(upload_id, part_number);
+        match fs::remove_file(&part_path).await {
+            Ok(()) => {
+                tracing::debug!("Discarded part {} for upload {}", part_number, upload_id);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AppError::Storage(format!(
+                "Failed to discard part {} for upload {}: {}",
+                part_number, upload_id, e
+            ))),
+        }
     }
 
     async fn read_part(&self, upload_id: &str, part_number: i32) -> Result<Bytes> {
@@ -215,31 +259,45 @@ impl StorageBackend for LocalStorage {
         );
 
         // Assemble to a staging file beside the destination so the final rename stays on one device.
-        let mut temp_file = fs::File::create(&temp_assembled).await.map_err(|e| {
+        let temp_file = fs::File::create(&temp_assembled).await.map_err(|e| {
             AppError::Storage(format!("Failed to create temp assembled file: {}", e))
         })?;
+        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, temp_file);
 
+        // Stream each part into the staging file (constant memory, no per-part fs::read).
         for part_num in 0..total_parts {
             let part_path = parts_path
                 .join(&upload_id_owned)
                 .join(format!("part_{:06}", part_num));
 
-            let part_data = fs::read(&part_path).await.map_err(|e| {
+            let part_file = fs::File::open(&part_path).await.map_err(|e| {
                 AppError::Storage(format!(
-                    "Failed to read part {} during assembly: {}",
+                    "Failed to open part {} during assembly: {}",
                     part_num, e
                 ))
             })?;
+            let mut part_reader = BufReader::with_capacity(IO_BUF_SIZE, part_file);
 
-            temp_file.write_all(&part_data).await.map_err(|e| {
-                AppError::Storage(format!("Failed to write to temp assembled file: {}", e))
-            })?;
+            let copied = tokio::io::copy_buf(&mut part_reader, &mut writer)
+                .await
+                .map_err(|e| {
+                    AppError::Storage(format!(
+                        "Failed to append part {} to temp assembled file: {}",
+                        part_num, e
+                    ))
+                })?;
 
-            tracing::debug!("Assembled part {} ({} bytes)", part_num, part_data.len());
+            tracing::debug!("Assembled part {} ({} bytes)", part_num, copied);
         }
 
-        temp_file.flush().await.map_err(|e| {
+        writer.flush().await.map_err(|e| {
             AppError::Storage(format!("Failed to flush temp assembled file: {}", e))
+        })?;
+        let temp_file = writer.into_inner();
+        // Make the staged bytes durable before the rename so a crash/power loss cannot leave
+        // a truncated file under the final name.
+        temp_file.sync_all().await.map_err(|e| {
+            AppError::Storage(format!("Failed to sync temp assembled file: {}", e))
         })?;
         drop(temp_file);
 
@@ -371,6 +429,34 @@ mod tests {
         assert_eq!(fs::read(&expected_final).await.unwrap(), b"hello world");
         assert!(!staged_final.exists());
         assert!(!storage.get_upload_parts_dir(&upload.id).exists());
+
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn store_part_stream_writes_exact_bytes_and_discard_is_idempotent() {
+        let root = test_root();
+        let storage = LocalStorage::new(
+            root.join("final").to_str().unwrap(),
+            root.join("temp").to_str().unwrap(),
+        )
+        .unwrap();
+        let upload = test_upload("upload-stream", None);
+
+        // Larger than the I/O buffer so several copy iterations are exercised.
+        let payload: Vec<u8> = (0..(3 * IO_BUF_SIZE + 123)).map(|i| (i % 251) as u8).collect();
+        let mut reader: &[u8] = &payload;
+
+        let stored = storage
+            .store_part_stream(&upload, 0, &mut reader)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&stored).await.unwrap(), payload);
+
+        storage.discard_part(&upload.id, 0).await.unwrap();
+        assert!(!Path::new(&stored).exists());
+        // Second discard of a missing part must not fail.
+        storage.discard_part(&upload.id, 0).await.unwrap();
 
         let _ = fs::remove_dir_all(&root).await;
     }

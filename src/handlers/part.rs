@@ -1,11 +1,16 @@
 use axum::{
-    body::Bytes,
+    body::Body,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{header, HeaderMap},
     Json,
 };
+use futures::TryStreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio_util::io::StreamReader;
 
 use crate::auth::PartTokenGenerator;
 use crate::db::schema::{PartStatus, UploadStatus};
@@ -24,11 +29,51 @@ pub struct PartUploadResponse {
     pub total_parts: i32,
 }
 
+/// `AsyncRead` adapter that hashes and counts every byte flowing through it, so a part
+/// can be checksummed while it streams to disk instead of being buffered in memory first.
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> (u64, String) {
+        (self.bytes, hex::encode(self.hasher.finalize()))
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for HashingReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let new_bytes = &buf.filled()[before..];
+            this.hasher.update(new_bytes);
+            this.bytes += new_bytes.len() as u64;
+        }
+        poll
+    }
+}
+
 pub async fn upload_part(
     State(state): State<AppState>,
     Path((upload_id, part_num)): Path<(String, i32)>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<PartUploadResponse>> {
     // Extract JWT token from Authorization header
     let token = headers
@@ -77,13 +122,27 @@ pub async fn upload_part(
         ));
     }
 
-    // Validate size
-    let body_len = body.len() as i64;
-    if body_len != claims.expected_size {
+    let expected_size = claims.expected_size;
+    if expected_size < 0 {
         return Err(AppError::BadRequest(format!(
-            "Part size mismatch: expected {}, got {}",
-            claims.expected_size, body_len
+            "Invalid expected part size {}",
+            expected_size
         )));
+    }
+
+    // Cheap early rejection when the client declares a wrong Content-Length; the exact
+    // byte count is verified again after streaming.
+    if let Some(declared) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        if declared != expected_size {
+            return Err(AppError::BadRequest(format!(
+                "Part size mismatch: expected {}, got {}",
+                expected_size, declared
+            )));
+        }
     }
 
     // Pre-flight: ensure the temp filesystem has room for this part plus a small headroom.
@@ -96,7 +155,7 @@ pub async fn upload_part(
         let temp_path = std::path::Path::new(&state.config.temp_storage_path);
         match available_space(temp_path) {
             Ok(free) => {
-                let needed = body_len as u64 + HEADROOM_BYTES;
+                let needed = expected_size as u64 + HEADROOM_BYTES;
                 if free < needed {
                     return Err(AppError::InsufficientStorage(format!(
                         "Temp storage low: {} bytes free at {}, need {} (part {} of upload {})",
@@ -114,21 +173,54 @@ pub async fn upload_part(
         }
     }
 
-    // Calculate checksum
-    let mut hasher = Sha256::new();
-    hasher.update(&body);
-    let checksum = hex::encode(hasher.finalize());
-
     tracing::info!(
-        "Uploading part {} for upload {} ({} bytes, checksum: {})",
+        "Receiving part {} for upload {} ({} bytes expected)",
         part_num,
         upload_id,
-        body_len,
-        &checksum[..16]
+        expected_size
     );
 
-    // Store the part
-    state.storage.store_part(&upload, part_num, body).await?;
+    // Stream the request body straight to storage while hashing it. The body is never
+    // materialised in memory; `take` caps the read at expected+1 bytes so an oversized
+    // body is detected without buffering or writing it in full.
+    let stream = body.into_data_stream().map_err(std::io::Error::other);
+    let reader = StreamReader::new(stream).take(expected_size as u64 + 1);
+    let mut hashing = HashingReader::new(reader);
+
+    state
+        .storage
+        .store_part_stream(&upload, part_num, &mut hashing)
+        .await?;
+    let (received, checksum) = hashing.finish();
+
+    // Validate size
+    if received != expected_size as u64 {
+        if let Err(e) = state.storage.discard_part(&upload_id, part_num).await {
+            tracing::warn!(
+                "Failed to discard rejected part {} of upload {}: {}",
+                part_num,
+                upload_id,
+                e
+            );
+        }
+        let got = if received > expected_size as u64 {
+            format!("more than {}", expected_size)
+        } else {
+            received.to_string()
+        };
+        return Err(AppError::BadRequest(format!(
+            "Part size mismatch: expected {}, got {}",
+            expected_size, got
+        )));
+    }
+
+    tracing::info!(
+        "Stored part {} for upload {} ({} bytes, checksum: {})",
+        part_num,
+        upload_id,
+        received,
+        &checksum[..16]
+    );
 
     // Update part status in database
     state

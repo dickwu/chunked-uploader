@@ -8,14 +8,38 @@ pub mod s3;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::db::schema::Upload;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
-    /// Store a chunk/part of an upload
+    /// Store a chunk/part of an upload from an in-memory buffer.
     async fn store_part(&self, upload: &Upload, part_number: i32, data: Bytes) -> Result<String>;
+
+    /// Store a chunk/part of an upload from an async byte stream, without holding the
+    /// whole part in memory. Backends that have not implemented streaming fall back to
+    /// buffering and delegating to `store_part`.
+    async fn store_part_stream(
+        &self,
+        upload: &Upload,
+        part_number: i32,
+        reader: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<String> {
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| AppError::Storage(format!("Failed to read part stream: {}", e)))?;
+        self.store_part(upload, part_number, Bytes::from(buf)).await
+    }
+
+    /// Remove a single part that was rejected after being written (size/checksum
+    /// mismatch). Must be idempotent. Default: no-op.
+    async fn discard_part(&self, _upload_id: &str, _part_number: i32) -> Result<()> {
+        Ok(())
+    }
 
     /// Read a part back (for assembly or verification)
     async fn read_part(&self, upload_id: &str, part_number: i32) -> Result<Bytes>;
