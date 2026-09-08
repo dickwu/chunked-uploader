@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::{AsyncRead, AsyncWriteExt, BufReader, BufWriter};
+use std::os::unix::io::AsRawFd;
+use tokio::io::{AsyncRead, AsyncWriteExt, BufWriter};
 
 use super::StorageBackend;
 use crate::db::schema::Upload;
@@ -11,6 +12,89 @@ use crate::error::{AppError, Result};
 /// Buffer size used when streaming part data to/from disk. Per-request memory stays
 /// flat (~1 MiB) regardless of CHUNK_SIZE_MB instead of holding whole parts on the heap.
 const IO_BUF_SIZE: usize = 1024 * 1024;
+
+/// Clone the whole `src` file into `dst` at `dest_offset` without moving data (XFS/btrfs
+/// reflink through the FICLONERANGE ioctl). Fails with EINVAL/EOPNOTSUPP/EXDEV when the
+/// filesystem or the offsets do not qualify; callers then fall back to a regular copy.
+#[cfg(target_os = "linux")]
+fn clone_file_into(
+    src: &std::fs::File,
+    dst: &std::fs::File,
+    dest_offset: u64,
+) -> std::io::Result<()> {
+    let arg = libc::file_clone_range {
+        src_fd: src.as_raw_fd() as i64,
+        src_offset: 0,
+        src_length: 0, // 0 = up to the end of the source file
+        dest_offset,
+    };
+    // SAFETY: both descriptors are open files owned by the caller and `arg` is a valid
+    // `file_clone_range` for the FICLONERANGE ioctl.
+    let rc = unsafe {
+        libc::ioctl(
+            dst.as_raw_fd(),
+            libc::FICLONERANGE,
+            &arg as *const libc::file_clone_range,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clone_file_into(
+    _src: &std::fs::File,
+    _dst: &std::fs::File,
+    _dest_offset: u64,
+) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Concatenate `part_000000..part_{total_parts-1}` from `parts_dir` into `staging` and fsync it.
+/// Each part is reflinked when possible (no data copied, so a 10 GB assembly takes about a
+/// second on XFS) and otherwise copied with `std::io::copy`, which uses copy_file_range on
+/// Linux. Returns (bytes assembled, parts that were reflinked).
+fn assemble_blocking(
+    parts_dir: &Path,
+    staging: &Path,
+    total_parts: i32,
+) -> std::io::Result<(u64, i32)> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut dst = std::fs::File::create(staging)?;
+    let mut offset: u64 = 0;
+    let mut cloned = 0;
+
+    for part_num in 0..total_parts {
+        let part_path = parts_dir.join(format!("part_{:06}", part_num));
+        let mut src = std::fs::File::open(&part_path).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("part {}: {}", part_num, e))
+        })?;
+        let len = src.metadata()?.len();
+
+        if clone_file_into(&src, &dst, offset).is_ok() {
+            cloned += 1;
+        } else {
+            dst.seek(SeekFrom::Start(offset))?;
+            let copied = std::io::copy(&mut src, &mut dst)?;
+            if copied != len {
+                return Err(std::io::Error::other(format!(
+                    "part {}: copied {} of {} bytes",
+                    part_num, copied, len
+                )));
+            }
+        }
+        offset += len;
+    }
+
+    // Make the staged bytes durable before the rename so a crash/power loss cannot leave a
+    // truncated file under the final name.
+    dst.sync_all()?;
+    Ok((offset, cloned))
+}
 
 pub struct LocalStorage {
     // Temp storage for parts (local SSD - fast I/O)
@@ -229,8 +313,6 @@ impl StorageBackend for LocalStorage {
         target_path: Option<&str>,
     ) -> Result<String> {
         let final_path = self.get_final_file_path(upload_id, filename, target_path);
-        let parts_path = self.parts_path.clone();
-        let upload_id_owned = upload_id.to_string();
 
         // Create target directory if needed
         if let Some(parent) = final_path.parent() {
@@ -258,48 +340,16 @@ impl StorageBackend for LocalStorage {
             temp_assembled
         );
 
-        // Assemble to a staging file beside the destination so the final rename stays on one device.
-        let temp_file = fs::File::create(&temp_assembled).await.map_err(|e| {
-            AppError::Storage(format!("Failed to create temp assembled file: {}", e))
-        })?;
-        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, temp_file);
-
-        // Stream each part into the staging file (constant memory, no per-part fs::read).
-        for part_num in 0..total_parts {
-            let part_path = parts_path
-                .join(&upload_id_owned)
-                .join(format!("part_{:06}", part_num));
-
-            let part_file = fs::File::open(&part_path).await.map_err(|e| {
-                AppError::Storage(format!(
-                    "Failed to open part {} during assembly: {}",
-                    part_num, e
-                ))
-            })?;
-            let mut part_reader = BufReader::with_capacity(IO_BUF_SIZE, part_file);
-
-            let copied = tokio::io::copy_buf(&mut part_reader, &mut writer)
-                .await
-                .map_err(|e| {
-                    AppError::Storage(format!(
-                        "Failed to append part {} to temp assembled file: {}",
-                        part_num, e
-                    ))
-                })?;
-
-            tracing::debug!("Assembled part {} ({} bytes)", part_num, copied);
-        }
-
-        writer.flush().await.map_err(|e| {
-            AppError::Storage(format!("Failed to flush temp assembled file: {}", e))
-        })?;
-        let temp_file = writer.into_inner();
-        // Make the staged bytes durable before the rename so a crash/power loss cannot leave
-        // a truncated file under the final name.
-        temp_file.sync_all().await.map_err(|e| {
-            AppError::Storage(format!("Failed to sync temp assembled file: {}", e))
-        })?;
-        drop(temp_file);
+        // Assemble to a staging file beside the destination so the final rename stays on one
+        // device. Runs on the blocking pool; see `assemble_blocking` for the reflink fast path.
+        let parts_dir = self.get_upload_parts_dir(upload_id);
+        let staging = temp_assembled.clone();
+        let (assembled_bytes, cloned_parts) = tokio::task::spawn_blocking(move || {
+            assemble_blocking(&parts_dir, &staging, total_parts)
+        })
+        .await
+        .map_err(|e| AppError::Storage(format!("Assembly task failed: {}", e)))?
+        .map_err(|e| AppError::Storage(format!("Failed to assemble parts: {}", e)))?;
 
         // Move the staged file into place.
         fs::rename(&temp_assembled, &final_path)
@@ -310,10 +360,12 @@ impl StorageBackend for LocalStorage {
         self.delete_parts(upload_id).await?;
 
         tracing::info!(
-            "Assembled {} parts into {:?} for upload {}",
+            "Assembled {} parts into {:?} for upload {} ({} bytes, {} parts via reflink)",
             total_parts,
             final_path,
-            upload_id
+            upload_id,
+            assembled_bytes,
+            cloned_parts
         );
 
         Ok(final_path.to_string_lossy().to_string())
@@ -431,6 +483,27 @@ mod tests {
         assert!(!storage.get_upload_parts_dir(&upload.id).exists());
 
         let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn assemble_blocking_concatenates_parts_in_order_and_reports_size() {
+        let root = test_root();
+        let parts_dir = root.join("parts");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        // First part is block-aligned in size, the last one is not — both paths must agree.
+        let parts: Vec<Vec<u8>> = vec![vec![1u8; 8192], vec![2u8; 4096], vec![3u8; 5]];
+        for (i, p) in parts.iter().enumerate() {
+            std::fs::write(parts_dir.join(format!("part_{:06}", i)), p).unwrap();
+        }
+        let staging = root.join(".out.assembling");
+
+        let (bytes, cloned) = assemble_blocking(&parts_dir, &staging, parts.len() as i32).unwrap();
+
+        let expected: Vec<u8> = parts.concat();
+        assert_eq!(bytes, expected.len() as u64);
+        assert!(cloned >= 0 && cloned <= parts.len() as i32);
+        assert_eq!(std::fs::read(&staging).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
