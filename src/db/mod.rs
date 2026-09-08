@@ -17,7 +17,17 @@ pub struct Database {
 
 impl Database {
     pub fn new(path: &str) -> Result<Self> {
-        let manager = SqliteConnectionManager::file(path);
+        // WAL + synchronous=NORMAL turn every commit from two fsyncs (~50 ms on this VM's
+        // system disk) into a WAL append. A 10 GB upload creates 1000 part rows at init and
+        // updates each part once, so this is the difference between a ~50 s and a sub-second
+        // init. Durability trade-off (the last commits may be lost on power failure) is fine:
+        // the part files on disk are the source of truth and a client simply re-uploads a
+        // part that is still marked pending.
+        let manager = SqliteConnectionManager::file(path).with_init(|conn| {
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=10000;",
+            )
+        });
         let pool = Pool::builder()
             .max_size(10)
             .build(manager)

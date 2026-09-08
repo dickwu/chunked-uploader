@@ -198,6 +198,7 @@ pub async fn run_finalization_task(state: AppState, upload_id: String) {
     };
 
     let total = parts.len().max(1);
+    let mut last_progress = 1;
     for (index, part) in parts.iter().enumerate() {
         if part.status != PartStatus::Uploaded {
             mark_finalization_failed(
@@ -212,12 +213,17 @@ pub async fn run_finalization_task(state: AppState, upload_id: String) {
         }
 
         let progress = 1 + (((index + 1) as i32 * 89) / (total as i32));
-        if let Err(e) = state.db.update_finalizing_progress(&upload_id, progress) {
-            tracing::warn!(
-                "Failed to update finalizing progress for {}: {}",
-                upload_id,
-                e
-            );
+        // Persist only when the percentage changes: at most 89 writes instead of one per part
+        // (1000 for a 10 GB upload).
+        if progress != last_progress {
+            last_progress = progress;
+            if let Err(e) = state.db.update_finalizing_progress(&upload_id, progress) {
+                tracing::warn!(
+                    "Failed to update finalizing progress for {}: {}",
+                    upload_id,
+                    e
+                );
+            }
         }
     }
 

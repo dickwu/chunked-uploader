@@ -218,26 +218,31 @@ impl Database {
     // ============ Part Operations ============
 
     pub fn create_parts(&self, parts: &[UploadPart]) -> Result<()> {
-        let conn = self.get_conn()?;
-        let mut stmt = conn.prepare(
-            r#"
-            INSERT INTO upload_parts (
-                upload_id, part_number, token_hash, status, size, checksum_sha256, uploaded_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            "#,
-        )?;
+        let mut conn = self.get_conn()?;
+        // One transaction for all rows: 1000 autocommit inserts meant 1000 journal commits.
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT INTO upload_parts (
+                    upload_id, part_number, token_hash, status, size, checksum_sha256, uploaded_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+            )?;
 
-        for part in parts {
-            stmt.execute(params![
-                part.upload_id,
-                part.part_number,
-                part.token_hash,
-                part.status.to_string(),
-                part.size,
-                part.checksum_sha256,
-                part.uploaded_at,
-            ])?;
+            for part in parts {
+                stmt.execute(params![
+                    part.upload_id,
+                    part.part_number,
+                    part.token_hash,
+                    part.status.to_string(),
+                    part.size,
+                    part.checksum_sha256,
+                    part.uploaded_at,
+                ])?;
+            }
         }
+        tx.commit()?;
 
         Ok(())
     }
