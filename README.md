@@ -248,6 +248,12 @@ Completed status example:
 }
 ```
 
+When the finalization finishes within `COMPLETE_WAIT_SECS` (the normal case with reflink
+assembly), `/complete` itself answers `200` with `"status": "complete"` and the `final_path`,
+and no polling is needed. A `PUT` for a part that is already stored is acknowledged with the
+same `200` response as the original upload instead of `409`, so a client that lost the first
+response can safely retry.
+
 ### 7. Cancel Upload (optional)
 
 ```bash
@@ -297,6 +303,7 @@ Note: cancel returns `409 Conflict` while `status=finalizing`.
 | `CHUNK_SIZE_MB` | `50` | Chunk size in MB |
 | `UPLOAD_TTL_HOURS` | `24` | Hours before incomplete uploads expire |
 | `MAX_CONCURRENT_FINALIZATIONS` | `4` | Limit of concurrent finalization jobs |
+| `COMPLETE_WAIT_SECS` | `20` | How long `POST /upload/{id}/complete` waits for the finalization before answering; a finalization that finishes in time is reported as `200 complete` in that same response |
 | `DATABASE_PATH` | `./uploads.db` | SQLite database path |
 | `SERVER_PORT` | `3000` | Server port |
 

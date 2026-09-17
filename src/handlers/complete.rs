@@ -4,6 +4,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 use crate::auth::ApiKeyAuth;
 use crate::db::schema::{PartStatus, UploadStatus};
@@ -44,120 +45,109 @@ pub async fn complete_upload(
 
     let upload = state.db.get_upload(&upload_id)?;
 
-    if upload.status == UploadStatus::Complete {
-        return Ok((
-            StatusCode::OK,
-            Json(CompleteUploadResponse {
-                file_id: upload.id,
-                filename: upload.filename,
-                total_size: upload.total_size,
-                status: "complete".to_string(),
-                phase: "complete".to_string(),
-                final_path: upload.final_path,
-                storage_backend: upload.storage_backend,
-                finalizing_progress_percent: 100,
-            }),
-        ));
-    }
-
-    if upload.status == UploadStatus::Finalizing {
-        // Re-trigger if finalization has been stale for >5 minutes (dead task from restart/crash)
-        const STALE_THRESHOLD_SECS: i64 = 300;
-        if let Ok(true) = state
-            .db
-            .restart_stale_finalization(&upload_id, STALE_THRESHOLD_SECS)
-        {
-            tracing::warn!(
-                "Re-triggering stale finalization for upload {} (no progress for >{}s)",
-                upload_id,
-                STALE_THRESHOLD_SECS
-            );
-
-            let state_clone = state.clone();
-            let upload_id_clone = upload_id.clone();
-            tokio::spawn(async move {
-                run_finalization_task(state_clone, upload_id_clone).await;
-            });
-
-            let current = state.db.get_upload(&upload_id)?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(CompleteUploadResponse {
-                    file_id: current.id,
-                    filename: current.filename,
-                    total_size: current.total_size,
-                    status: "finalizing".to_string(),
-                    phase: "finalizing".to_string(),
-                    final_path: current.final_path,
-                    storage_backend: current.storage_backend,
-                    finalizing_progress_percent: current.finalizing_progress_percent,
-                }),
-            ));
+    match upload.status {
+        UploadStatus::Complete => {
+            return Ok((StatusCode::OK, Json(build_response(upload))));
         }
+        UploadStatus::Finalizing => {
+            // Re-trigger if finalization has been stale for >5 minutes (dead task from restart/crash)
+            const STALE_THRESHOLD_SECS: i64 = 300;
+            if let Ok(true) = state
+                .db
+                .restart_stale_finalization(&upload_id, STALE_THRESHOLD_SECS)
+            {
+                tracing::warn!(
+                    "Re-triggering stale finalization for upload {} (no progress for >{}s)",
+                    upload_id,
+                    STALE_THRESHOLD_SECS
+                );
+                spawn_finalization(&state, &upload_id);
+            }
+        }
+        UploadStatus::Pending | UploadStatus::Failed => {
+            if !state.db.all_parts_uploaded(&upload_id)? {
+                let uploaded = state.db.count_uploaded_parts(&upload_id)?;
+                return Err(AppError::BadRequest(format!(
+                    "Not all parts uploaded: {}/{} complete",
+                    uploaded, upload.total_parts
+                )));
+            }
 
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(CompleteUploadResponse {
-                file_id: upload.id,
-                filename: upload.filename,
-                total_size: upload.total_size,
-                status: "finalizing".to_string(),
-                phase: "finalizing".to_string(),
-                final_path: upload.final_path,
-                storage_backend: upload.storage_backend,
-                finalizing_progress_percent: upload.finalizing_progress_percent,
-            }),
-        ));
+            if state.db.try_start_finalization(&upload_id)? {
+                tracing::info!(
+                    "Queued upload finalization: id={}, filename={}, parts={}",
+                    upload_id,
+                    upload.filename,
+                    upload.total_parts
+                );
+                spawn_finalization(&state, &upload_id);
+            }
+        }
     }
 
-    if !state.db.all_parts_uploaded(&upload_id)? {
-        let uploaded = state.db.count_uploaded_parts(&upload_id)?;
-        return Err(AppError::BadRequest(format!(
-            "Not all parts uploaded: {}/{} complete",
-            uploaded, upload.total_parts
-        )));
-    }
-
-    let started = state.db.try_start_finalization(&upload_id)?;
-    if started {
-        tracing::info!(
-            "Queued upload finalization: id={}, filename={}, parts={}",
-            upload_id,
-            upload.filename,
-            upload.total_parts
-        );
-
-        let state_clone = state.clone();
-        let upload_id_clone = upload_id.clone();
-        tokio::spawn(async move {
-            run_finalization_task(state_clone, upload_id_clone).await;
-        });
-    }
-
-    let current = state.db.get_upload(&upload_id)?;
+    // Stay on the line while the finalization runs, up to COMPLETE_WAIT_SECS. Assembly is
+    // a reflink of parts that are long since on disk, so a 10 GB upload is normally
+    // `complete` within a few seconds and gets a 200 with its final path right here. The
+    // client then has nothing left to do: no /status polling, and no single failed poll
+    // that can turn a finished upload into an error on its side. Anything slower still
+    // gets the 202 + poll protocol.
+    let current = wait_for_finalization(&state, &upload_id, state.config.complete_wait).await?;
     let status_code = if current.status == UploadStatus::Complete {
         StatusCode::OK
     } else {
         StatusCode::ACCEPTED
     };
+    Ok((status_code, Json(build_response(current))))
+}
 
-    let response = CompleteUploadResponse {
-        file_id: current.id,
-        filename: current.filename,
-        total_size: current.total_size,
-        status: current.status.to_string(),
-        phase: match current.status {
-            UploadStatus::Complete => "complete".to_string(),
-            UploadStatus::Finalizing => "finalizing".to_string(),
-            UploadStatus::Failed => "failed".to_string(),
-            UploadStatus::Pending => "uploading".to_string(),
-        },
-        final_path: current.final_path,
-        storage_backend: current.storage_backend,
-        finalizing_progress_percent: current.finalizing_progress_percent,
+fn spawn_finalization(state: &AppState, upload_id: &str) {
+    let state_clone = state.clone();
+    let upload_id_clone = upload_id.to_string();
+    tokio::spawn(async move {
+        run_finalization_task(state_clone, upload_id_clone).await;
+    });
+}
+
+/// Poll the upload row until it is complete or failed, or `budget` has elapsed. Returns the
+/// last row read either way.
+async fn wait_for_finalization(
+    state: &AppState,
+    upload_id: &str,
+    budget: Duration,
+) -> Result<crate::db::schema::Upload> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    let deadline = Instant::now() + budget;
+    loop {
+        let current = state.db.get_upload(upload_id)?;
+        let terminal = matches!(
+            current.status,
+            UploadStatus::Complete | UploadStatus::Failed
+        );
+        let now = Instant::now();
+        if terminal || now >= deadline {
+            return Ok(current);
+        }
+        tokio::time::sleep(POLL_INTERVAL.min(deadline - now)).await;
+    }
+}
+
+fn build_response(upload: crate::db::schema::Upload) -> CompleteUploadResponse {
+    let (status, phase, progress) = match upload.status {
+        UploadStatus::Complete => ("complete", "complete", 100),
+        UploadStatus::Finalizing => ("finalizing", "finalizing", upload.finalizing_progress_percent),
+        UploadStatus::Failed => ("failed", "failed", upload.finalizing_progress_percent),
+        UploadStatus::Pending => ("pending", "uploading", upload.finalizing_progress_percent),
     };
-
-    Ok((status_code, Json(response)))
+    CompleteUploadResponse {
+        file_id: upload.id,
+        filename: upload.filename,
+        total_size: upload.total_size,
+        status: status.to_string(),
+        phase: phase.to_string(),
+        final_path: upload.final_path,
+        storage_backend: upload.storage_backend,
+        finalizing_progress_percent: progress,
+    }
 }
 
 pub async fn run_finalization_task(state: AppState, upload_id: String) {

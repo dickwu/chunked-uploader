@@ -13,25 +13,46 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::db::schema::Upload;
 use crate::error::{AppError, Result};
 
+/// The 400 returned when a part body is not exactly the size announced at init. Readers
+/// are capped at `expected + 1` bytes, so "got more than" is all that can be said about an
+/// oversized body.
+pub fn part_size_mismatch(expected: u64, got: u64) -> AppError {
+    let got = if got > expected {
+        format!("more than {}", expected)
+    } else {
+        got.to_string()
+    };
+    AppError::BadRequest(format!(
+        "Part size mismatch: expected {}, got {}",
+        expected, got
+    ))
+}
+
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
     /// Store a chunk/part of an upload from an in-memory buffer.
     async fn store_part(&self, upload: &Upload, part_number: i32, data: Bytes) -> Result<String>;
 
     /// Store a chunk/part of an upload from an async byte stream, without holding the
-    /// whole part in memory. Backends that have not implemented streaming fall back to
-    /// buffering and delegating to `store_part`.
+    /// whole part in memory. `expected_size` is the exact number of bytes the part must
+    /// contain: a stream of any other length is rejected with `part_size_mismatch` and
+    /// must leave no trace in storage. Backends that have not implemented streaming fall
+    /// back to buffering and delegating to `store_part`.
     async fn store_part_stream(
         &self,
         upload: &Upload,
         part_number: i32,
         reader: &mut (dyn AsyncRead + Send + Unpin),
+        expected_size: u64,
     ) -> Result<String> {
         let mut buf = Vec::new();
         reader
             .read_to_end(&mut buf)
             .await
             .map_err(|e| AppError::Storage(format!("Failed to read part stream: {}", e)))?;
+        if buf.len() as u64 != expected_size {
+            return Err(part_size_mismatch(expected_size, buf.len() as u64));
+        }
         self.store_part(upload, part_number, Bytes::from(buf)).await
     }
 

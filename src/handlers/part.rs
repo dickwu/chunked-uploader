@@ -109,11 +109,6 @@ pub async fn upload_part(
     // Get part record
     let part = state.db.get_part(&upload_id, part_num)?;
 
-    // Check if part already uploaded
-    if part.status == PartStatus::Uploaded {
-        return Err(AppError::Conflict("Part already uploaded".to_string()));
-    }
-
     // Validate token hash
     let token_hash = PartTokenGenerator::hash_token(token);
     if token_hash != part.token_hash {
@@ -128,6 +123,30 @@ pub async fn upload_part(
             "Invalid expected part size {}",
             expected_size
         )));
+    }
+
+    // A PUT for a part that is already stored is a retry whose first response the client
+    // never saw (its per-attempt timeout fired, the connection dropped, or the browser
+    // resent the request). Answer it exactly like the original. A 409 here would be
+    // retried three times by the SDK and then fail the whole upload, hours in. The body is
+    // drained so the client gets a clean response instead of a reset connection.
+    if part.status == PartStatus::Uploaded {
+        let drained = drain_body(body, expected_size as u64).await;
+        tracing::info!(
+            "Part {} of upload {} is already stored; acknowledged the retry ({} bytes drained)",
+            part_num,
+            upload_id,
+            drained
+        );
+        let uploaded_count = state.db.count_uploaded_parts(&upload_id)?;
+        return Ok(Json(PartUploadResponse {
+            upload_id,
+            part_number: part_num,
+            status: "uploaded".to_string(),
+            checksum_sha256: part.checksum_sha256.unwrap_or_default(),
+            uploaded_parts: uploaded_count,
+            total_parts: upload.total_parts,
+        }));
     }
 
     // Cheap early rejection when the client declares a wrong Content-Length; the exact
@@ -182,35 +201,25 @@ pub async fn upload_part(
 
     // Stream the request body straight to storage while hashing it. The body is never
     // materialised in memory; `take` caps the read at expected+1 bytes so an oversized
-    // body is detected without buffering or writing it in full.
+    // body is detected without buffering or writing it in full. The backend verifies the
+    // byte count itself and stores nothing unless it is exactly right, so a bad body can
+    // never disturb a good copy of the part written by another request.
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = StreamReader::new(stream).take(expected_size as u64 + 1);
     let mut hashing = HashingReader::new(reader);
 
     state
         .storage
-        .store_part_stream(&upload, part_num, &mut hashing)
+        .store_part_stream(&upload, part_num, &mut hashing, expected_size as u64)
         .await?;
     let (received, checksum) = hashing.finish();
 
-    // Validate size
     if received != expected_size as u64 {
-        if let Err(e) = state.storage.discard_part(&upload_id, part_num).await {
-            tracing::warn!(
-                "Failed to discard rejected part {} of upload {}: {}",
-                part_num,
-                upload_id,
-                e
-            );
-        }
-        let got = if received > expected_size as u64 {
-            format!("more than {}", expected_size)
-        } else {
-            received.to_string()
-        };
-        return Err(AppError::BadRequest(format!(
-            "Part size mismatch: expected {}, got {}",
-            expected_size, got
+        // The backend accepted a byte count it was told to reject: a backend bug, not a
+        // client error, and not something to paper over with a retryable 4xx.
+        return Err(AppError::Internal(format!(
+            "Storage accepted {} bytes for part {} of upload {} but {} were expected",
+            received, part_num, upload_id, expected_size
         )));
     }
 
@@ -238,4 +247,13 @@ pub async fn upload_part(
         uploaded_parts: uploaded_count,
         total_parts: upload.total_parts,
     }))
+}
+
+/// Read and discard a request body, capped at `limit + 1` bytes. Used to acknowledge a
+/// duplicate part upload without leaving unread bytes on the connection.
+async fn drain_body(body: Body, limit: u64) -> u64 {
+    let stream = body.into_data_stream().map_err(std::io::Error::other);
+    let mut reader = StreamReader::new(stream).take(limit + 1);
+    let mut sink = tokio::io::sink();
+    tokio::io::copy(&mut reader, &mut sink).await.unwrap_or(0)
 }

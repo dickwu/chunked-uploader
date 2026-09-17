@@ -39,7 +39,7 @@ impl CleanupService {
     pub async fn cleanup_expired(&self) {
         tracing::debug!("Running cleanup for expired uploads...");
 
-        match self.db.list_expired_pending_uploads() {
+        match self.db.list_expired_unfinished_uploads() {
             Ok(expired_uploads) => {
                 for upload in expired_uploads {
                     if let Err(e) = self.storage.cleanup_incomplete_upload(&upload).await {
@@ -59,7 +59,12 @@ impl CleanupService {
                         continue;
                     }
 
-                    tracing::info!("Cleaned up expired upload: {}", upload.id);
+                    tracing::info!(
+                        "Cleaned up expired {} upload {} ({})",
+                        upload.status,
+                        upload.id,
+                        upload.filename
+                    );
                 }
             }
             Err(e) => {

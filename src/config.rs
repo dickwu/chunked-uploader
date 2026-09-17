@@ -38,6 +38,10 @@ pub struct Config {
     pub chunk_size_bytes: u64,
     pub upload_ttl_hours: u64,
     pub max_concurrent_finalizations: usize,
+    /// How long `POST /upload/{id}/complete` waits for a finalization it just started (or
+    /// found running) before answering, so that fast finalizations are reported as
+    /// `complete` in the same request and the client never has to poll `/status`.
+    pub complete_wait: std::time::Duration,
 
     // Server
     pub database_path: String,
@@ -102,6 +106,12 @@ impl Config {
             .parse()
             .context("Invalid MAX_CONCURRENT_FINALIZATIONS")?;
 
+        // Must stay below the SDK's per-request timeout (30 s) and Cloudflare's 100 s.
+        let complete_wait_secs: u64 = env::var("COMPLETE_WAIT_SECS")
+            .unwrap_or_else(|_| "20".to_string())
+            .parse()
+            .context("Invalid COMPLETE_WAIT_SECS")?;
+
         let database_path =
             env::var("DATABASE_PATH").unwrap_or_else(|_| "./uploads.db".to_string());
 
@@ -130,6 +140,7 @@ impl Config {
             chunk_size_bytes: chunk_size_mb * 1024 * 1024,
             upload_ttl_hours,
             max_concurrent_finalizations,
+            complete_wait: std::time::Duration::from_secs(complete_wait_secs),
             database_path,
             server_port,
         })

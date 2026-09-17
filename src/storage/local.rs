@@ -5,9 +5,10 @@ use tokio::fs;
 use std::os::unix::io::AsRawFd;
 use tokio::io::{AsyncRead, AsyncWriteExt, BufWriter};
 
-use super::StorageBackend;
+use super::{part_size_mismatch, StorageBackend};
 use crate::db::schema::Upload;
 use crate::error::{AppError, Result};
+use uuid::Uuid;
 
 /// Buffer size used when streaming part data to/from disk. Per-request memory stays
 /// flat (~1 MiB) regardless of CHUNK_SIZE_MB instead of holding whole parts on the heap.
@@ -218,8 +219,9 @@ impl LocalStorage {
 impl StorageBackend for LocalStorage {
     async fn store_part(&self, upload: &Upload, part_number: i32, data: Bytes) -> Result<String> {
         // In-memory entry point kept for API compatibility; the streaming path does the work.
+        let expected = data.len() as u64;
         let mut reader: &[u8] = &data;
-        self.store_part_stream(upload, part_number, &mut reader)
+        self.store_part_stream(upload, part_number, &mut reader, expected)
             .await
     }
 
@@ -228,6 +230,7 @@ impl StorageBackend for LocalStorage {
         upload: &Upload,
         part_number: i32,
         reader: &mut (dyn AsyncRead + Send + Unpin),
+        expected_size: u64,
     ) -> Result<String> {
         let upload_id = &upload.id;
         let part_path = self.get_part_path(upload_id, part_number);
@@ -239,31 +242,55 @@ impl StorageBackend for LocalStorage {
             })?;
         }
 
-        let file = fs::File::create(&part_path)
+        // Every request writes its own private file and renames it into place only once
+        // the byte count is right. Retried or duplicate PUTs for the same part (a client
+        // whose first attempt timed out while the server was still receiving it) therefore
+        // never truncate or delete bytes another request is writing, and a body that dies
+        // half-way never leaves a short `part_NNNNNN` behind for finalization to trip on.
+        let tmp_path = part_path.with_file_name(format!(
+            "part_{:06}.tmp-{}",
+            part_number,
+            Uuid::new_v4().simple()
+        ));
+
+        let file = fs::File::create(&tmp_path)
             .await
             .map_err(|e| AppError::Storage(format!("Failed to create part file: {}", e)))?;
         let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
 
         // Stream straight from the request body to disk: ~1 MiB of buffering per request
-        // instead of a whole part (50 MB by default) on the heap.
+        // instead of a whole part on the heap.
         let write_result = async {
             let n = tokio::io::copy(&mut *reader, &mut writer).await?;
             writer.flush().await?;
             Ok::<u64, std::io::Error>(n)
         }
         .await;
+        drop(writer);
 
         let written = match write_result {
             Ok(n) => n,
             Err(e) => {
-                drop(writer);
-                let _ = fs::remove_file(&part_path).await;
+                let _ = fs::remove_file(&tmp_path).await;
                 return Err(AppError::Storage(format!(
                     "Failed to write part data: {}",
                     e
                 )));
             }
         };
+
+        if written != expected_size {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(part_size_mismatch(expected_size, written));
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, &part_path).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(AppError::Storage(format!(
+                "Failed to move part {} of upload {} into place: {}",
+                part_number, upload_id, e
+            )));
+        }
 
         tracing::debug!(
             "Stored part {} for upload {} ({} bytes) at {:?}",
@@ -369,6 +396,31 @@ impl StorageBackend for LocalStorage {
         );
 
         Ok(final_path.to_string_lossy().to_string())
+    }
+
+    async fn cleanup_incomplete_upload(&self, upload: &Upload) -> Result<()> {
+        self.delete_parts(&upload.id).await?;
+
+        // A finalization that failed part-way leaves `.{id}_{name}.assembling` next to the
+        // destination; nothing else ever removes it once the upload is given up on.
+        let final_path =
+            self.get_final_file_path(&upload.id, &upload.filename, upload.target_path.as_deref());
+        let staging = Self::get_assembled_temp_path(&final_path);
+        match fs::remove_file(&staging).await {
+            Ok(()) => tracing::info!(
+                "Removed stale staging file {:?} of upload {}",
+                staging,
+                upload.id
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "Failed to remove stale staging file {:?} of upload {}: {}",
+                staging,
+                upload.id,
+                e
+            ),
+        }
+        Ok(())
     }
 
     async fn delete_parts(&self, upload_id: &str) -> Result<()> {
@@ -521,15 +573,91 @@ mod tests {
         let mut reader: &[u8] = &payload;
 
         let stored = storage
-            .store_part_stream(&upload, 0, &mut reader)
+            .store_part_stream(&upload, 0, &mut reader, payload.len() as u64)
             .await
             .unwrap();
         assert_eq!(fs::read(&stored).await.unwrap(), payload);
+        // No private temp file may survive a successful store.
+        let leftovers: Vec<_> = std::fs::read_dir(storage.get_upload_parts_dir(&upload.id))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {:?}", leftovers);
 
         storage.discard_part(&upload.id, 0).await.unwrap();
         assert!(!Path::new(&stored).exists());
         // Second discard of a missing part must not fail.
         storage.discard_part(&upload.id, 0).await.unwrap();
+
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn short_or_oversized_part_bodies_leave_nothing_behind() {
+        let root = test_root();
+        let storage = LocalStorage::new(
+            root.join("final").to_str().unwrap(),
+            root.join("temp").to_str().unwrap(),
+        )
+        .unwrap();
+        let upload = test_upload("upload-sizes", None);
+        let part_path = storage.get_part_path(&upload.id, 3);
+
+        // A good copy of the part is already on disk (say, from the client's first attempt).
+        storage
+            .store_part(&upload, 3, Bytes::from_static(b"good!!"))
+            .await
+            .unwrap();
+
+        let mut short: &[u8] = b"abc";
+        let err = storage
+            .store_part_stream(&upload, 3, &mut short, 6)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("got 3")), "{err}");
+
+        let mut long: &[u8] = b"abcdefg";
+        let err = storage
+            .store_part_stream(&upload, 3, &mut long, 6)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("more than 6")), "{err}");
+
+        // The rejected bodies neither replaced nor removed the good part, and left no temp files.
+        assert_eq!(fs::read(&part_path).await.unwrap(), b"good!!");
+        let names: Vec<_> = std::fs::read_dir(storage.get_upload_parts_dir(&upload.id))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["part_000003".to_string()]);
+
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_parts_and_stale_staging_file() {
+        let root = test_root();
+        let storage = LocalStorage::new(
+            root.join("final").to_str().unwrap(),
+            root.join("temp").to_str().unwrap(),
+        )
+        .unwrap();
+        let upload = test_upload("upload-stale", None);
+        storage
+            .store_part(&upload, 0, Bytes::from_static(b"hello "))
+            .await
+            .unwrap();
+        let final_path = storage.get_final_file_path(&upload.id, &upload.filename, None);
+        let staging = LocalStorage::get_assembled_temp_path(&final_path);
+        fs::write(&staging, b"partial").await.unwrap();
+
+        storage.cleanup_incomplete_upload(&upload).await.unwrap();
+
+        assert!(!staging.exists());
+        assert!(!storage.get_upload_parts_dir(&upload.id).exists());
+        // Idempotent: nothing left to remove is not an error.
+        storage.cleanup_incomplete_upload(&upload).await.unwrap();
 
         let _ = fs::remove_dir_all(&root).await;
     }

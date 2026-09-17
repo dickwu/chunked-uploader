@@ -170,8 +170,9 @@ impl Database {
         Ok(uploads)
     }
 
-    /// List expired pending uploads for cleanup.
-    pub fn list_expired_pending_uploads(&self) -> Result<Vec<Upload>> {
+    /// List expired uploads that never finished (still pending, or whose finalization
+    /// failed and was never retried) for cleanup.
+    pub fn list_expired_unfinished_uploads(&self) -> Result<Vec<Upload>> {
         let conn = self.get_conn()?;
         let now = chrono::Utc::now().timestamp();
 
@@ -183,7 +184,7 @@ impl Database {
                    finalization_error, finalizing_progress_percent,
                    created_at, updated_at, expires_at
             FROM uploads
-            WHERE expires_at < ?1 AND status = 'pending'
+            WHERE expires_at < ?1 AND status IN ('pending', 'failed')
             "#,
         )?;
         let uploads: Vec<Upload> = stmt
