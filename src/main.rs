@@ -13,7 +13,7 @@ use axum::{
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tower_http::LatencyUnit;
 use tracing::Level;
@@ -152,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
             CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods(Any)
-                .allow_headers(Any),
+                .allow_headers(AllowHeaders::mirror_request()),
         )
         // One INFO line per request (method, uri, status, latency) with RUST_LOG
         // tower_http=info: the only origin-side record of what a client actually asked for
